@@ -162,6 +162,7 @@ export function createMethodsRPC(
           url: node.url,
           invalidate: false,
           moduleType: transformResult.__vitestModuleType,
+          pathBase: transformResult.__vitestPathBase,
         }
         warm[node.url] = entry
         if (node.id !== node.url) {

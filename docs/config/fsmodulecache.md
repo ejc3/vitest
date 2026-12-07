@@ -13,7 +13,7 @@ In watch mode, Vitest caches all transformed files in memory, which makes reruns
 
 A single cache directory is shared by every project in the workspace. By default it lives in `node_modules` at the workspace root; use [`fsModuleCachePath`](/config/fsmodulecachepath) to change its location. You can delete the cache by running [`vitest --clearCache`](/guide/cli#clearcache).
 
-Inside the cache directory, Vitest keeps the modules in a separate folder for every lockfile (`node_modules/.package-lock.json`, `node_modules/.pnpm/lock.yaml`, `bun.lock` and so on), so packages with their own lockfile do not remove each other's modules. The folder is named after the location and the content of the lockfile, for example `3f9c1a20-fb1a696e`. When the lockfile changes, Vitest removes the folder of its previous content before running the tests.
+Inside the cache directory, Vitest keeps the modules in a separate folder for every lockfile (`node_modules/.package-lock.json`, `node_modules/.pnpm/lock.yaml`, `bun.lock` and so on), so packages with their own lockfile do not remove each other's modules. The folder is named after the location of the lockfile inside the workspace and its content, for example `3f9c1a20-fb1a696e`, so every checkout of the workspace uses the same folder name. When the lockfile changes, Vitest removes the folder of its previous content before running the tests.
 
 If the config and the CLI do not set this option, Vitest reads it from the `VITEST_FS_MODULE_CACHE` environment variable. Set it to `false` to disable the cache without changing the project:
 
@@ -46,6 +46,14 @@ DEBUG=vitest:cache:fs vitest --fsModuleCache
 ::: tip
 The location of the cache is a single, workspace-wide directory. See [`fsModuleCachePath`](/config/fsmodulecachepath) to move it.
 :::
+
+## Sharing the cache between checkouts {#sharing}
+
+Cached files store paths inside the workspace root relative to it, so a cache filled in one checkout can be read from another checkout of the same code, for example a git worktree, a CI job that restores the cache, or a remote build directory. Copy the cache into the other checkout, or point [`fsModuleCachePath`](/config/fsmodulecachepath) at a directory both checkouts can reach.
+
+Checkouts with the same lockfile use the same folder in a shared directory. When their lockfiles differ, each run removes the folder of the other checkout's lockfile, so they do not reuse each other's modules.
+
+When the cached code of a module imports a file inside the other checkout, Vitest transforms the module again instead of running the other checkout's file. The [manifest](#manifest) is not shared: each checkout writes its own.
 
 ## Manifest {#manifest}
 

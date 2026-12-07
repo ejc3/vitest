@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { resolve } from 'pathe'
 import { EvaluatedModules, ModuleRunner } from 'vite/module-runner'
 import { VitestTransport } from '../../runtime/moduleRunner/moduleTransport'
-import { splitSourceMap } from '../../utils/moduleSourceMap'
+import { parseCachedModuleFile } from '../../utils/moduleCacheRoot'
 import { environments } from './index'
 
 function isBuiltinEnvironment(env: VitestEnvironment): env is BuiltinEnvironment {
@@ -34,7 +34,10 @@ function createEnvironmentLoader(root: string, rpc: WorkerRPC): ModuleRunner {
           async fetchModule(id, importer, options) {
             const result = await rpc.fetch(id, importer, '__vitest__', options)
             if ('cached' in result) {
-              const { code, sourceMap } = splitSourceMap(readFileSync(result.tmp, 'utf-8'))
+              const { code, sourceMap } = parseCachedModuleFile(
+                readFileSync(result.tmp, 'utf-8'),
+                result.pathBase,
+              )
               return { code, sourceMap, ...result }
             }
             if (isWindows && 'externalize' in result) {

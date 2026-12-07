@@ -37,10 +37,13 @@ import { getStaticMocks } from './staticMocks'
 
 const debugFs = createDebugger('vitest:cache:fs')
 
-const saveCachePromises = new Map<
-  string,
-  Promise<VitestFetchResult | FetchCachedFileSystemResult>
->()
+// what a save resolves to, before each caller adds its own `pathBase`
+interface SavedResult {
+  result: VitestFetchResult | FetchCachedFileSystemResult
+  portable: boolean
+}
+
+const saveCachePromises = new Map<string, Promise<SavedResult>>()
 const readFilePromises = new Map<string, Promise<string | null>>()
 
 export class ModuleTransformService {
@@ -180,7 +183,7 @@ export class ModuleTransformService {
       const transformResult = moduleGraphModule.transformResult
       const tmpPath = transformResult?.__vitestTmp
       if (typeof tmpPath === 'string') {
-        return getCachedResult(result, tmpPath)
+        return getCachedResult(result, tmpPath, transformResult?.__vitestPathBase)
       }
 
       const tmpDir = join(this.tmpProjectDir, environment.name)
@@ -192,6 +195,7 @@ export class ModuleTransformService {
       }
 
       const tmpFile = join(tmpDir, hash('sha1', result.id, 'hex'))
+      // tmp copies keep absolute paths, so `pathBase` is not passed on
       return this.cacheResult(result, tmpFile, transformResult).then((result) => {
         if (transformResult) {
           transformResult.__vitestTmp = tmpFile
@@ -203,7 +207,8 @@ export class ModuleTransformService {
     this.fsCache.recordManifestModule(this.config, environment, moduleGraphModule.url, cachePath)
 
     if (saveCachePromises.has(cachePath)) {
-      return saveCachePromises.get(cachePath)!.then((result) => {
+      return saveCachePromises.get(cachePath)!.then((saved) => {
+        const result = this.withPathBase(saved)
         this.recordResult(trace, result)
         return result
       })
@@ -248,6 +253,8 @@ export class ModuleTransformService {
     // only after the cache is read back in the next one
     if ('code' in result && moduleGraphModule.transformResult) {
       moduleGraphModule.transformResult.__vitestTmp = cachePath
+      moduleGraphModule.transformResult.__vitestPathBase =
+        'pathBase' in cachedResult ? cachedResult.pathBase : undefined
     }
     return cachedResult
   }
@@ -359,6 +366,7 @@ export class ModuleTransformService {
         tmp: moduleGraphModule.transformResult.__vitestTmp,
         url: moduleGraphModule.url,
         invalidate: false,
+        pathBase: moduleGraphModule.transformResult.__vitestPathBase,
         moduleType: await this.cachedModuleType(
           moduleGraphModule.file,
           moduleGraphModule.transformResult.code,
@@ -406,6 +414,7 @@ export class ModuleTransformService {
       deps: cachedModule.deps,
       dynamicDeps: cachedModule.dynamicDeps,
       __vitestTmp: cachePath,
+      __vitestPathBase: cachedModule.pathBase,
       __vitestModuleType: moduleType,
       __vitestStaticMocks: cachedModule.staticMocks,
       __vitestSourceMap: cachedModule.sourceMap ?? null,
@@ -434,6 +443,7 @@ export class ModuleTransformService {
       url: moduleGraphModule.url,
       invalidate: false,
       moduleType,
+      pathBase: cachedModule.pathBase,
     }
   }
 
@@ -458,6 +468,13 @@ export class ModuleTransformService {
               ?.id ?? id) !== id) ||
           // the resolver trusts /@fs/ urls without checking that the file exists
           (url.startsWith('/@fs/') && moduleNode.file != null && !existsSync(moduleNode.file))
+        // a cache file written in another checkout must not import that checkout's files
+        if (moduleNode && this.isInOtherCheckout(moduleNode.file, cachedModule.relocatedFrom)) {
+          debugFs?.(
+            `${c.red('[relocate]')} ${cachedModule.id} imports ${moduleNode.file}, which belongs to the checkout in ${cachedModule.relocatedFrom}`,
+          )
+          return null
+        }
         if (stale) {
           debugFs?.(
             `${c.red('[stale]')} ${cachedModule.id} imports ${url}, which no longer resolves to ${id}`,
@@ -476,6 +493,21 @@ export class ModuleTransformService {
     if (resolved.length === importedModules.length) {
       return resolved
     }
+  }
+
+  /** Paths in the fs module cache files are relative to it. */
+  get cachePathBase(): string | undefined {
+    return this.fsCache.pathBase ?? undefined
+  }
+
+  private isInOtherCheckout(file: string | null, otherBase: string | undefined): boolean {
+    // virtual modules have no file
+    if (file == null || otherBase == null) {
+      return false
+    }
+    const base = this.fsCache.pathBase
+    // a checkout can be nested in the other one
+    return file.startsWith(`${otherBase}/`) && !(base != null && file.startsWith(`${base}/`))
   }
 
   private async fetchAndProcess(
@@ -543,18 +575,18 @@ export class ModuleTransformService {
     mappings = false,
     coverageData?: unknown,
   ): Promise<FetchResult | FetchCachedFileSystemResult> {
-    const returnResult = 'code' in result ? getCachedResult(result, cachePath) : result
+    const savedResult = 'code' in result ? getCachedResult(result, cachePath, undefined) : result
 
     if (saveCachePromises.has(cachePath)) {
-      return saveCachePromises.get(cachePath)!
+      return saveCachePromises.get(cachePath)!.then((saved) => this.withPathBase(saved))
     }
 
     const savePromise = this.fsCache
       .saveCachedModule(cachePath, result, transformResult, imports, mappings, coverageData)
-      .then(() => returnResult)
-      .catch((error) => {
+      .then((portable): SavedResult => ({ result: savedResult, portable }))
+      .catch((error): SavedResult => {
         debugFs?.(`failed to cache ${cachePath}, serving it inline: ${error}`)
-        return result
+        return { result, portable: false }
       })
       .finally(() => {
         saveCachePromises.delete(cachePath)
@@ -562,7 +594,12 @@ export class ModuleTransformService {
 
     saveCachePromises.set(cachePath, savePromise)
 
-    return savePromise
+    return savePromise.then((saved) => this.withPathBase(saved))
+  }
+
+  // the promise of a save can be shared by Vitest instances in other checkouts
+  private withPathBase({ result, portable }: SavedResult) {
+    return portable && 'tmp' in result ? { ...result, pathBase: this.cachePathBase } : result
   }
 
   private readFileConcurrently(file: string): Promise<string | null> {
@@ -665,6 +702,7 @@ function getSourceMap(result: TransformResult): string | undefined {
 function getCachedResult(
   result: Extract<VitestFetchResult, { code: string }>,
   tmp: string,
+  pathBase: string | undefined,
 ): FetchCachedFileSystemResult {
   return {
     cached: true as const,
@@ -674,6 +712,7 @@ function getCachedResult(
     url: result.url,
     invalidate: result.invalidate,
     moduleType: result.moduleType,
+    pathBase,
   }
 }
 
@@ -714,6 +753,8 @@ declare module 'vite' {
     // on-disk location of the transformed code, written by either the
     // `experimental.fsModuleCache` store or the forks pool's tmp copies
     __vitestTmp?: string
+    // set when the file in `__vitestTmp` holds paths relative to it
+    __vitestPathBase?: string
     __vitestModuleType?: ModuleType
     // set by the hoistMocks plugin; null when the file was not hoisted
     __vitestStaticMocks?: StaticMockCall[] | null

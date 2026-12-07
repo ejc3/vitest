@@ -4,13 +4,14 @@ import type { ModuleType, VitestFetchResult } from '../../types/general'
 import type { Vitest } from '../core'
 import type { ResolvedConfig } from '../types/config'
 import { hash } from 'node:crypto'
-import fs, { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
 import { readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { parse, stringify } from 'flatted'
-import { basename, dirname, join, relative } from 'pathe'
+import { basename, dirname, join, normalize, relative } from 'pathe'
 import c from 'tinyrainbow'
 import { searchForWorkspaceRoot } from 'vite'
 import { createDebugger } from '../../utils/debugger'
+import { CACHE_ROOT_PLACEHOLDER, expandCacheRoot } from '../../utils/moduleCacheRoot'
 import { appendCacheMeta, appendSourceMap, splitCachedModule } from '../../utils/moduleSourceMap'
 import { withLabel } from '../reporters/renderers/utils'
 import { forgetCacheDirTag, tagCacheDir } from './cachedirTag'
@@ -52,19 +53,32 @@ type ManifestEntries = Record<ManifestSection, Map<string, string>>
 
 // Default location of the module cache. It lives inside `node_modules` at the
 // workspace root so it's shared by every project. Modules are stored in a folder
-// named after the lockfile location and content.
+// named after the lockfile location in the workspace and its content.
 const DEFAULT_CACHE_DIRNAME = '.vitest-cache'
 
 const parallelFsCacheRead = new Map<
   string,
-  Promise<{ code: string; sourceMap: string | undefined; meta: CachedInlineModuleMeta } | undefined>
+  Promise<{ code: string; sourceMap: string | undefined; metaJson: string } | undefined>
 >()
 
 export class FileSystemModuleCache {
   private rootCache: string
   private lockfile: Lockfile | undefined
+  // the lockfile folder is named relative to it, so every checkout picks the same folder
+  private workspaceRoot: string
+  /**
+   * Cached files store paths inside this directory relative to it, so that a
+   * cache filled in one checkout can be read from another checkout. It is the
+   * workspace root, or `null` when paths stay absolute.
+   */
+  public readonly pathBase: string | null
+  // the forms of the path base that are replaced: its real path and the path it was found at
+  private pathBaseForms: string[]
+  private pathBaseRE: RegExp | null
+  // cache files whose paths are written relative to `pathBase`; tmp copies are not
+  private portablePaths = new Set<string>()
 
-  private version = '1.0.0-beta.10'
+  private version = '1.0.0-beta.12'
   private fsCacheRoots = new WeakMap<ResolvedConfig, string | null>()
   private fsEnvironmentHashMap = new WeakMap<DevEnvironment, string>()
   private fsCacheKeyGenerators = new WeakMap<ResolvedConfig, Set<CacheKeyIdGenerator>>()
@@ -84,9 +98,20 @@ export class FileSystemModuleCache {
   private transformedModules = new Set<string>()
 
   constructor(private vitest: Vitest) {
+    const workspaceRoot = normalize(searchForWorkspaceRoot(vitest.viteConfig.root))
     this.rootCache =
-      vitest.config.fsModuleCachePath ||
-      join(searchForWorkspaceRoot(vitest.viteConfig.root), 'node_modules', DEFAULT_CACHE_DIRNAME)
+      vitest.config.fsModuleCachePath || join(workspaceRoot, 'node_modules', DEFAULT_CACHE_DIRNAME)
+    this.workspaceRoot = workspaceRoot
+    // module ids are real paths
+    const realRoot = normalize(tryRealpathSync(workspaceRoot))
+    const usable =
+      // relative to the file system root, every path would be relative
+      dirname(realRoot) !== realRoot &&
+      // these would need escaping where the placeholder is expanded in a string
+      !/["'`\\]/.test(realRoot + workspaceRoot)
+    this.pathBase = usable ? realRoot : null
+    this.pathBaseForms = usable ? Array.from(new Set([realRoot, workspaceRoot])) : []
+    this.pathBaseRE = usable ? createPathMatcher(this.pathBaseForms) : null
   }
 
   public defineCacheKeyGenerator(config: ResolvedConfig, callback: CacheKeyIdGenerator): void {
@@ -148,10 +173,11 @@ export class FileSystemModuleCache {
                 return
               }
 
+              // the meta is parsed by the reader: processes with another path base share this read
               return {
                 code,
                 sourceMap,
-                meta: this.fromBase64(meta),
+                metaJson: Buffer.from(meta, 'base64').toString('utf-8'),
               }
             },
             (error) => {
@@ -178,15 +204,54 @@ export class FileSystemModuleCache {
     if (!fileResult) {
       return
     }
-    const { code, sourceMap, meta } = fileResult
+    const { code, sourceMap, metaJson } = fileResult
+    let meta = parse(metaJson) as CachedInlineModuleFileMeta
+    // only a file with relative paths can be read from another checkout
+    const pathBase = meta.relative ? (this.pathBase ?? undefined) : undefined
+    if (pathBase) {
+      meta = parse(expandCacheRoot(metaJson, pathBase)) as CachedInlineModuleFileMeta
+    }
+    const coverageJson = meta.hasCoverageData ? await readCoverageData(cachedFilePath) : undefined
+
+    const writtenBase = meta.pathBase == null ? null : decodePath(meta.pathBase)
+    const relocated = writtenBase !== this.pathBase
+    if (relocated) {
+      // the placeholder can only be expanded with a base
+      if (!meta.relative || writtenBase == null || this.pathBase == null) {
+        debugFs?.(`${c.red('[relocate]')} ${cachedFilePath} was written with a different path base`)
+        return
+      }
+      // a path the cache could not make relative still points into the other checkout
+      const stillReferenced = [code, sourceMap, metaJson, coverageJson].some(
+        (content) => content != null && containsPath(content, writtenBase),
+      )
+      if (stillReferenced) {
+        debugFs?.(
+          `${c.red('[relocate]')} ${meta.id} in ${cachedFilePath} still references ${writtenBase}, transforming by vite instead`,
+        )
+        return
+      }
+    }
+
+    let coverageData: unknown
+    if (coverageJson != null) {
+      try {
+        coverageData = JSON.parse(expandCacheRoot(coverageJson, pathBase))
+      } catch {
+        debugFs?.(`${c.red('[empty]')} the coverage data of ${cachedFilePath} cannot be read`)
+        return
+      }
+    }
 
     debugFs?.(`${c.green('[read]')} ${meta.id} is cached in ${cachedFilePath}`)
 
     return {
       id: meta.id,
       file: meta.file,
-      code,
-      sourceMap,
+      code: expandCacheRoot(code, pathBase),
+      sourceMap: sourceMap && expandCacheRoot(sourceMap, pathBase),
+      relocatedFrom: relocated ? (writtenBase ?? undefined) : undefined,
+      pathBase,
       imports: meta.imports,
       mappings: meta.mappings,
       moduleType: meta.moduleType,
@@ -194,7 +259,7 @@ export class FileSystemModuleCache {
       dynamicDeps: meta.dynamicDeps,
       staticMocks: meta.staticMocks,
       hasCoverageData: meta.hasCoverageData,
-      coverageData: meta.hasCoverageData ? await readCoverageData(cachedFilePath) : undefined,
+      coverageData,
     }
   }
 
@@ -205,35 +270,56 @@ export class FileSystemModuleCache {
     imports: CachedModuleImports = { urls: [], ids: {} },
     mappings: boolean = false,
     coverageData?: unknown,
-  ): Promise<void> {
-    if ('code' in fetchResult) {
-      const result = {
-        file: fetchResult.file,
-        id: fetchResult.id,
-        imports,
-        mappings,
-        moduleType: fetchResult.moduleType,
-        deps: transformResult?.deps,
-        dynamicDeps: transformResult?.dynamicDeps,
-        staticMocks: transformResult?.__vitestStaticMocks,
-        hasCoverageData: coverageData !== undefined,
-      } satisfies Omit<CachedInlineModuleMeta, 'code' | 'coverageData'>
-      debugFs?.(`${c.yellow('[write]')} ${fetchResult.id} is cached in ${cachedFilePath}`)
-
-      await Promise.all([
-        // Coverage data is stored in separate file so that it's not transferred to the workers
-        result.hasCoverageData &&
-          atomicWriteFile(getCoverageDataPath(cachedFilePath), JSON.stringify(coverageData)),
-
-        atomicWriteFile(
-          cachedFilePath,
-          appendSourceMap(
-            appendCacheMeta(fetchResult.code, this.toBase64(result)),
-            fetchResult.sourceMap,
-          ),
-        ),
-      ])
+  ): Promise<boolean> {
+    if (!('code' in fetchResult)) {
+      return false
     }
+    const coverageJson = coverageData === undefined ? undefined : JSON.stringify(coverageData)
+    // a placeholder the transform added would be expanded into a path on read
+    const portable =
+      this.portablePaths.has(cachedFilePath) &&
+      ![fetchResult.code, fetchResult.sourceMap, coverageJson].some((content) =>
+        content?.includes(CACHE_ROOT_PLACEHOLDER),
+      )
+    if (!portable) {
+      this.portablePaths.delete(cachedFilePath)
+    }
+    const collapse = portable
+      ? (content: string) => this.collapsePaths(content)
+      : (content: string) => content
+    const result = {
+      file: fetchResult.file,
+      id: fetchResult.id,
+      imports,
+      mappings,
+      moduleType: fetchResult.moduleType,
+      deps: transformResult?.deps,
+      dynamicDeps: transformResult?.dynamicDeps,
+      staticMocks: transformResult?.__vitestStaticMocks,
+      hasCoverageData: coverageData !== undefined,
+      // encoded, so that making paths relative leaves it intact
+      pathBase: this.pathBase != null ? encodePath(this.pathBase) : undefined,
+      relative: portable,
+    } satisfies CachedInlineModuleFileMeta
+    debugFs?.(`${c.yellow('[write]')} ${fetchResult.id} is cached in ${cachedFilePath}`)
+
+    await Promise.all([
+      // Coverage data is stored in separate file so that it's not transferred to the workers
+      result.hasCoverageData &&
+        atomicWriteFile(getCoverageDataPath(cachedFilePath), collapse(coverageJson!)),
+
+      atomicWriteFile(
+        cachedFilePath,
+        appendSourceMap(
+          appendCacheMeta(
+            collapse(fetchResult.code),
+            Buffer.from(collapse(stringify(result))).toString('base64'),
+          ),
+          fetchResult.sourceMap && collapse(fetchResult.sourceMap),
+        ),
+      ),
+    ])
+    return portable
   }
 
   getCoverageData(environment: DevEnvironment, id: string): unknown {
@@ -265,14 +351,20 @@ export class FileSystemModuleCache {
     }
   }
 
-  private toBase64(obj: unknown) {
-    const json = stringify(obj)
-    return Buffer.from(json).toString('base64')
+  /** The file is written with paths relative to `pathBase`. */
+  isPortable(cachedFilePath: string): boolean {
+    return this.portablePaths.has(cachedFilePath)
   }
 
-  private fromBase64(obj: string) {
-    const json = Buffer.from(obj, 'base64').toString('utf-8')
-    return parse(json)
+  /**
+   * Replaces the path base with a placeholder, so the result does not depend on
+   * where the checkout is. `expandCacheRoot` reverses it.
+   */
+  collapsePaths(content: string): string {
+    if (!this.pathBaseRE || !this.pathBaseForms.some((form) => content.includes(form))) {
+      return content
+    }
+    return content.replace(this.pathBaseRE, CACHE_ROOT_PLACEHOLDER)
   }
 
   invalidateCachePath(environment: DevEnvironment, id: string): void {
@@ -326,7 +418,7 @@ export class FileSystemModuleCache {
       return this.fsCacheRoots.get(vitestConfig) ?? null
     }
     const directory = vitestConfig.fsModuleCachePath || this.rootCache
-    let cacheRoot: string | null = join(directory, this.getLockfileFolder(directory))
+    let cacheRoot: string | null = join(directory, this.getLockfileFolder())
     try {
       const isNewDirectory = !existsSync(directory)
       mkdirSync(cacheRoot, { recursive: true })
@@ -357,6 +449,15 @@ export class FileSystemModuleCache {
   ): string | null {
     const cacheRoot = this.getCacheRoot(vitestConfig)
     if (cacheRoot == null) {
+      return null
+    }
+
+    // the placeholder in the source would be expanded into a path on read
+    if (this.pathBase && fileContent.includes(CACHE_ROOT_PLACEHOLDER)) {
+      this.saveMemoryCache(environment, id, null)
+      debugMemory?.(
+        `${c.yellow('[write]')} ${id} was bailed out because it contains ${CACHE_ROOT_PLACEHOLDER}`,
+      )
       return null
     }
 
@@ -425,7 +526,7 @@ export class FileSystemModuleCache {
       // everything in the key that does not depend on the module, as one digest
       environmentHash = hash(
         'sha1',
-        (process.env.NODE_ENV ?? '') + this.version + cacheConfig,
+        (process.env.NODE_ENV ?? '') + this.version + this.collapsePaths(cacheConfig),
         'hex',
       )
       this.fsEnvironmentHashMap.set(environment, environmentHash)
@@ -435,14 +536,23 @@ export class FileSystemModuleCache {
     // read live because the optimizer can re-run after `environmentHash` is memoized
     const depsOptimizer = environment.depsOptimizer
     const optimizerHash = depsOptimizer
-      ? environment.config.cacheDir + depsOptimizer.metadata.browserHash
+      ? this.collapsePaths(environment.config.cacheDir) + depsOptimizer.metadata.browserHash
       : ''
 
-    hashString += id + fileContent + environmentHash + coverageAffectsCache + optimizerHash
+    // paths are relative to `pathBase`, so another checkout computes the same key
+    hashString +=
+      this.collapsePaths(id) +
+      this.collapsePaths(fileContent) +
+      environmentHash +
+      coverageAffectsCache +
+      optimizerHash
 
     const cacheKey = hash('sha1', hashString, 'hex')
 
     const fsResultPath = join(cacheRoot, cacheKey)
+    if (this.pathBase) {
+      this.portablePaths.add(fsResultPath)
+    }
     debugMemory?.(`${c.yellow('[write]')} ${id} generated a cache in ${fsResultPath}`)
     this.saveMemoryCache(environment, id, fsResultPath)
     return fsResultPath
@@ -576,10 +686,10 @@ export class FileSystemModuleCache {
     environmentKeys.set(id, cache)
   }
 
-  private getLockfileFolder(directory: string): string {
+  private getLockfileFolder(): string {
     this.lockfile ??= getLockfile(this.vitest.config.root)
-    const location = hash('sha1', relative(directory, this.lockfile.dir), 'hex').slice(0, 8)
-    return `${location}-${this.lockfile.hash}`
+    const location = relative(this.workspaceRoot, this.lockfile.dir)
+    return `${hash('sha1', location, 'hex').slice(0, 8)}-${this.lockfile.hash}`
   }
 
   // a lockfile change can update plugins, Vite or Vitest, so the modules cached
@@ -604,7 +714,7 @@ export class FileSystemModuleCache {
 
     const removed = await Promise.all(
       this.getCacheDirectories().map(async (directory) => {
-        const current = this.getLockfileFolder(directory)
+        const current = this.getLockfileFolder()
         const location = current.slice(0, current.indexOf('-') + 1)
         const entries = await readdir(directory).catch(() => [])
         const outdated = entries.filter((name) => name.startsWith(location) && name !== current)
@@ -691,6 +801,10 @@ export interface CachedInlineModuleMeta {
   file: string | null
   code: string
   sourceMap?: string
+  /** The path base of the checkout that wrote the cache file, when it is another one. */
+  relocatedFrom?: string
+  /** Set when the file holds paths relative to it, and readers have to expand them. */
+  pathBase?: string
   mappings: boolean
   imports: CachedModuleImports
   moduleType?: ModuleType
@@ -699,6 +813,17 @@ export interface CachedInlineModuleMeta {
   staticMocks?: StaticMockCall[] | null
   hasCoverageData?: boolean
   coverageData?: unknown
+}
+
+// what the `//# vitestCache=` comment holds
+type CachedInlineModuleFileMeta = Omit<
+  CachedInlineModuleMeta,
+  'code' | 'sourceMap' | 'coverageData' | 'relocatedFrom' | 'pathBase'
+> & {
+  // the path base of the checkout that wrote the file, base64, see `encodePath`
+  pathBase?: string
+  // paths inside `pathBase` are written as the placeholder
+  relative?: boolean
 }
 
 export interface CachedModuleImports {
@@ -857,10 +982,52 @@ function tryStatSync(file: string): fs.Stats | undefined {
   }
 }
 
-async function readCoverageData(cachedFilePath: string): Promise<unknown> {
+async function readCoverageData(cachedFilePath: string): Promise<string | undefined> {
   try {
-    return JSON.parse(await readFile(getCoverageDataPath(cachedFilePath), 'utf-8'))
+    return await readFile(getCoverageDataPath(cachedFilePath), 'utf-8')
   } catch {}
+}
+
+function tryRealpathSync(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
+// a path starts at the start of a string, a token or a url, and ends at a separator
+const PATH_START = String.raw`(?<=^|["'\`\s(\[{,=:;]|file://|file:///|/@fs|/@fs/)`
+const PATH_END = String.raw`(?=[/\\"'\`?#\s),:;\]}]|$)`
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+// matches a base where it is a whole path, or the start of a path:
+// "/repo" and "/repo/a.js", but not "/repo-2/a.js" or "/opt/repo/a.js"
+function createPathMatcher(bases: string[]): RegExp {
+  // the longer form first, when one form is the start of the other
+  const forms = [...bases].sort((a, b) => b.length - a.length).map(escapeRegExp)
+  return new RegExp(`${PATH_START}(?:${forms.join('|')})${PATH_END}`, 'g')
+}
+
+// any form of the path, also inside a longer path, so that this finds the
+// references `collapsePaths` did not replace; it can also match a different
+// path that ends with this one, which only costs a transform
+function containsPath(content: string, path: string): boolean {
+  return [path, path.replaceAll('/', '\\'), path.replaceAll('/', '\\\\'), encodeURI(path)].some(
+    (form) =>
+      content.includes(form) && new RegExp(`${escapeRegExp(form)}${PATH_END}`).test(content),
+  )
+}
+
+function encodePath(path: string): string {
+  return Buffer.from(path).toString('base64')
+}
+
+function decodePath(encoded: string): string {
+  return Buffer.from(encoded, 'base64').toString('utf-8')
 }
 
 function getCoverageDataPath(cachedFilePath: string): string {

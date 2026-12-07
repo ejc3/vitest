@@ -7,7 +7,8 @@ import { isRunnableDevEnvironment } from 'vite'
 import { ModuleRunner } from 'vite/module-runner'
 import { VitestModuleEvaluator } from '#module-evaluator'
 import { VitestEvaluatedModules } from '../../runtime/moduleRunner/evaluatedModules'
-import { splitSourceMap, withInlineSourceMap } from '../../utils/moduleSourceMap'
+import { parseCachedModuleFile } from '../../utils/moduleCacheRoot'
+import { withInlineSourceMap } from '../../utils/moduleSourceMap'
 import { normalizeResolvedIdToUrl } from './normalizeUrl'
 
 export class ServerModuleRunner extends ModuleRunner {
@@ -36,7 +37,10 @@ export class ServerModuleRunner extends ModuleRunner {
               let result: VitestFetchResult | FetchCachedFileSystemResult =
                 await transformService.fetch(data[0], data[1], environment, false, data[2])
               if ('tmp' in result) {
-                const { code, sourceMap } = splitSourceMap(await readFile(result.tmp, 'utf-8'))
+                const { code, sourceMap } = parseCachedModuleFile(
+                  await readFile(result.tmp, 'utf-8'),
+                  result.pathBase,
+                )
                 result = { ...result, code, sourceMap }
               }
               return {

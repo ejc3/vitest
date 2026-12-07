@@ -6,8 +6,8 @@ import type { Traces } from '../../utils/traces'
 import type { ExternalModulesExecutor } from '../external-executor'
 import type { CreateImportMeta } from './moduleRunner'
 import fs from 'node:fs'
+import { parseCachedModuleFile } from '../../utils/moduleCacheRoot'
 import { isBrowserExternal, isBuiltin, toBuiltin } from '../../utils/modules'
-import { splitSourceMap } from '../../utils/moduleSourceMap'
 import { isInspectorOpen } from '../inspector'
 import { getSafeWorkerState } from '../utils'
 import { getCachedVitestImport } from './cachedResolver'
@@ -235,7 +235,10 @@ export function startVitestModuleRunner(options: ContextModuleRunnerOptions): Vi
             if (warmResult) {
               if ('tmp' in warmResult) {
                 try {
-                  const { code, sourceMap } = splitSourceMap(readFileSync(warmResult.tmp, 'utf-8'))
+                  const { code, sourceMap } = parseCachedModuleFile(
+                    readFileSync(warmResult.tmp, 'utf-8'),
+                    warmResult.pathBase,
+                  )
                   return { code, sourceMap, ...warmResult }
                 } catch {
                   // the tmp file is gone — fall back to a live fetch
@@ -251,7 +254,10 @@ export function startVitestModuleRunner(options: ContextModuleRunnerOptions): Vi
             rpc().fetch(id, importer, environment(), options, otelCarrier),
           )
           if ('cached' in result) {
-            const { code, sourceMap } = splitSourceMap(readFileSync(result.tmp, 'utf-8'))
+            const { code, sourceMap } = parseCachedModuleFile(
+              readFileSync(result.tmp, 'utf-8'),
+              result.pathBase,
+            )
             return { code, sourceMap, ...result }
           }
           return result

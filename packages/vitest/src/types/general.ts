@@ -87,6 +87,8 @@ export interface FetchCachedFileSystemResult {
   url: string
   invalidate: boolean
   moduleType?: ModuleType
+  /** The fs module cache stores paths in `tmp` relative to it. */
+  pathBase?: string
 }
 
 // These need to be compatible with Tinyrainbow's bg-colors, and CSS's background-color
